@@ -84,4 +84,8 @@ rm -rf ~/.config/opencode/notifier
 
 Then restart opencode.
 
+## License
+
+MIT
+
 
