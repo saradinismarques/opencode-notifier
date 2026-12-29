@@ -1,6 +1,10 @@
 // OpenCode notifier: posts a macOS notification, optionally with permission buttons.
 //
-// Usage: OpenCode <title> <subtitle> <message> [--actions]
+// Usage: OpenCode <title> <subtitle> <message> [--actions] [--id <identifier>]
+//        OpenCode --clear <prefix>
+//
+// --id sets the notification identifier (default: random), so it can be cleared later.
+// --clear removes every delivered notification whose identifier starts with <prefix>.
 //
 // With --actions, it shows Allow once / Always allow / Deny buttons, waits for a
 // click, prints the choice to stdout and exits:
@@ -13,12 +17,24 @@ import AppKit
 import UserNotifications
 
 let args = Array(CommandLine.arguments.dropFirst())
-let wantsActions = args.contains("--actions")
-let text = args.filter { $0 != "--actions" }
+var wantsActions = false
+var customID: String?
+var clearPrefix: String?
+var text: [String] = []
+var i = 0
+while i < args.count {
+  switch args[i] {
+  case "--actions": wantsActions = true
+  case "--id" where i + 1 < args.count: customID = args[i + 1]; i += 1
+  case "--clear" where i + 1 < args.count: clearPrefix = args[i + 1]; i += 1
+  default: text.append(args[i])
+  }
+  i += 1
+}
 let title = text.count > 0 ? text[0] : "OpenCode"
 let subtitle = text.count > 1 ? text[1] : ""
 let body = text.count > 2 ? text[2] : ""
-let requestID = UUID().uuidString
+let requestID = customID ?? UUID().uuidString
 let center = UNUserNotificationCenter.current()
 
 func finish(_ result: String?) -> Never {
@@ -80,8 +96,15 @@ let category = UNNotificationCategory(
 )
 center.setNotificationCategories([category])
 
-// Opened with no arguments (e.g. macOS relaunching us after a click): just quit soon.
-if text.isEmpty {
+if let prefix = clearPrefix {
+  // Remove this session's notifications from the screen and Notification Center.
+  center.getDeliveredNotifications { delivered in
+    let ids = delivered.map(\.request.identifier).filter { $0.hasPrefix(prefix) }
+    if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { finish(String(ids.count)) }
+  }
+} else if text.isEmpty {
+  // Opened with no arguments (e.g. macOS relaunching us after a click): just quit soon.
   DispatchQueue.main.asyncAfter(deadline: .now() + 2) { finish(nil) }
 } else {
   center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in

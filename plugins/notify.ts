@@ -6,6 +6,7 @@ import type { Plugin } from "@opencode-ai/plugin"
 import { execFile, spawn, type ChildProcess } from "node:child_process"
 import { basename, join } from "node:path"
 import { existsSync } from "node:fs"
+import { appendFile } from "node:fs/promises"
 import { homedir } from "node:os"
 
 // Only send "done" for replies that took at least this long (unless they needed your input).
@@ -13,8 +14,8 @@ const DONE_MIN_SECONDS = 30
 
 const TERMINALS = ["terminal", "iterm2", "ghostty", "kitty", "wezterm", "alacritty", "warp", "hyper"]
 
-// Robot-icon notifier app, built from ~/.config/opencode/notifier/src/main.swift.
-const NOTIFIER = join(homedir(), ".config/opencode/notifier/OpenCode.app/Contents/MacOS/OpenCode")
+// Robot-icon notifier app, built from ~/opencode-notifier/notifier/src/main.swift.
+const NOTIFIER = join(homedir(), "opencode-notifier/notifier/OpenCode.app/Contents/MacOS/OpenCode")
 
 // Plain-English descriptions for permission requests.
 const PERMISSIONS: Record<string, string> = {
@@ -77,6 +78,20 @@ const terminalFocused = async () => {
   return !front || front === own
 }
 
+// Tab title status icons. OpenCode sets the title to "OC | <session>"; we add an icon in front.
+const TITLE_ICONS = { working: "⏳", waiting: "🔔", done: "✅", error: "❌" } as const
+type TitleState = keyof typeof TITLE_ICONS | "idle"
+
+// Writes the tab title straight to this session's terminal (OSC 0 escape sequence).
+const setTabTitle = async (title: string) => {
+  const tty = await getOwnTty()
+  if (!tty) return
+  const clean = title.replace(/[\x00-\x1f\x7f]/g, " ")
+  try {
+    await appendFile(tty, `\x1b]0;${clean}\x07`)
+  } catch {}
+}
+
 const focusTerminal = () => {
   const app = TERMINAL_APPS[process.env.TERM_PROGRAM ?? ""]
   if (app) run("open", ["-a", app])
@@ -89,10 +104,19 @@ const shorten = (text: string, max = 120) => {
 
 type Note = { title: string; subtitle: string; message: string }
 
+// Every notification from this opencode process gets an identifier starting with TAG,
+// so they can all be cleared once you're back in this terminal tab.
+const TAG = `opencode-${process.pid}-`
+let counter = 0
+const nextID = () => `${TAG}${Date.now()}-${counter++}`
+
 // Fire-and-forget notification. Arguments go via argv, so text never needs escaping.
 const notify = (n: Note) => {
   const args = [n.title, n.subtitle, shorten(n.message, 200)]
-  if (existsSync(NOTIFIER)) return run(NOTIFIER, args)
+  if (existsSync(NOTIFIER)) {
+    onPosted()
+    return run(NOTIFIER, [...args, "--id", nextID()])
+  }
   return run("osascript", [
     "-e",
     "on run argv",
@@ -110,14 +134,51 @@ const notifyWithActions = (n: Note, onChoice: (choice: string) => void): ChildPr
     notify(n)
     return
   }
-  const child = spawn(NOTIFIER, [n.title, n.subtitle, shorten(n.message, 200), "--actions"], {
+  onPosted()
+  const child = spawn(NOTIFIER, [n.title, n.subtitle, shorten(n.message, 200), "--actions", "--id", nextID()], {
     stdio: ["ignore", "pipe", "ignore"],
   })
+  approvalPrompts.add(child)
   let out = ""
   child.stdout?.on("data", (d) => (out += d))
-  child.on("close", () => onChoice(out.trim()))
+  child.on("close", () => {
+    approvalPrompts.delete(child)
+    onChoice(out.trim())
+  })
   child.on("error", () => {})
   return child
+}
+
+// While notifications from this session are on screen, check every second whether you're
+// back in this terminal tab; when you are, remove them (and cancel pending approval prompts,
+// since you can answer in the terminal). Also cleared as soon as you reply in the session.
+const approvalPrompts = new Set<ChildProcess>()
+let watching = false
+let onScreen = false // notifications from this session may still be showing
+
+const clearNotifications = async () => {
+  if (!onScreen) return
+  onScreen = false
+  for (const child of approvalPrompts) child.kill("SIGTERM")
+  approvalPrompts.clear()
+  if (!existsSync(NOTIFIER)) return
+  await run(NOTIFIER, ["--clear", TAG])
+  // Catch a notification that was still being delivered during the first clear.
+  setTimeout(() => void run(NOTIFIER, ["--clear", TAG]), 2000)
+}
+
+const onPosted = () => {
+  onScreen = true
+  if (watching) return
+  watching = true
+  void (async () => {
+    const deadline = Date.now() + 24 * 60 * 60 * 1000
+    while (onScreen && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 1000))
+      if (onScreen && (await terminalFocused())) await clearNotifications()
+    }
+    watching = false
+  })()
 }
 
 export const Notify: Plugin = async ({ client, directory, serverUrl }) => {
@@ -129,6 +190,35 @@ export const Notify: Plugin = async ({ client, directory, serverUrl }) => {
 
   const markBusy = (id?: string) => {
     if (id && !busySince.has(id)) busySince.set(id, Date.now())
+  }
+
+  // --- Tab title icons ---------------------------------------------------------
+  // The tab shows the main (non-subagent) session this terminal is working on.
+  let titleSession: string | undefined
+  let titleState: TitleState = "idle"
+  const titleTimers: ReturnType<typeof setTimeout>[] = []
+
+  const renderTitle = async () => {
+    const s = titleSession ? await session(titleSession) : undefined
+    const named = s?.title && !/^new session/i.test(s.title)
+    const base = named ? `OC | ${shorten(s!.title!, 60)}` : "OC"
+    const icon = titleState === "idle" ? "" : `${TITLE_ICONS[titleState]} `
+    await setTabTitle(icon + base)
+  }
+
+  // Write now, then again shortly after, in case OpenCode rewrites the title itself.
+  const updateTitle = () => {
+    titleTimers.splice(0).forEach(clearTimeout)
+    void renderTitle()
+    for (const ms of [400, 2000]) titleTimers.push(setTimeout(() => void renderTitle(), ms))
+  }
+
+  const setTitleState = async (sessionID: string | undefined, state: TitleState) => {
+    if (!sessionID || (await session(sessionID)).child) return
+    if (sessionID === titleSession && state === titleState) return
+    titleSession = sessionID
+    titleState = state
+    updateTitle()
   }
 
   const session = async (id?: string) => {
@@ -199,10 +289,17 @@ export const Notify: Plugin = async ({ client, directory, serverUrl }) => {
       const p = e.properties ?? {}
       switch (e.type) {
         case "session.status":
-          if (p.status?.type === "busy") markBusy(p.sessionID)
+          if (p.status?.type === "busy") {
+            // Starting a new reply means you sent a message here: you're back, clear old alerts.
+            if (!busySince.has(p.sessionID) && !(await session(p.sessionID)).child) void clearNotifications()
+            markBusy(p.sessionID)
+            // Don't hide a pending question/approval behind "working".
+            if (!(p.sessionID === titleSession && titleState === "waiting")) void setTitleState(p.sessionID, "working")
+          }
           return
 
         case "session.idle": {
+          void setTitleState(p.sessionID, "done")
           const started = busySince.get(p.sessionID)
           const asked = neededInput.has(p.sessionID)
           busySince.delete(p.sessionID)
@@ -214,6 +311,7 @@ export const Notify: Plugin = async ({ client, directory, serverUrl }) => {
         }
 
         case "question.asked": {
+          void setTitleState(p.sessionID, "waiting")
           markBusy(p.sessionID)
           neededInput.add(p.sessionID)
           const qs = p.questions ?? []
@@ -230,10 +328,13 @@ export const Notify: Plugin = async ({ client, directory, serverUrl }) => {
         case "question.replied":
         case "question.rejected":
           waiting.delete(p.requestID ?? p.id)
+          void clearNotifications() // you answered, so you're here
+          if (p.sessionID === titleSession && titleState === "waiting") void setTitleState(p.sessionID, "working")
           return
 
         case "permission.asked": {
           const id: string | undefined = p.id
+          void setTitleState(p.sessionID, "waiting")
           markBusy(p.sessionID)
           neededInput.add(p.sessionID)
           const action = PERMISSIONS[p.permission] ?? `Wants to use ${p.permission ?? "a tool"}`
@@ -260,19 +361,23 @@ export const Notify: Plugin = async ({ client, directory, serverUrl }) => {
           // Answered in the terminal (or via a button): clear the notification.
           const id = p.permissionID ?? p.requestID
           waiting.delete(id)
+          if (p.sessionID === titleSession && titleState === "waiting") void setTitleState(p.sessionID, "working")
           pending.get(id)?.kill("SIGTERM")
           pending.delete(id)
+          void clearNotifications() // you answered, so you're here
           return
         }
 
         case "session.error": {
           if (p.error?.name === "MessageAbortedError") return // you pressed Esc
+          void setTitleState(p.sessionID, "error")
           const msg = p.error?.data?.message ?? p.error?.name ?? "Unknown error"
           return send(p.sessionID, "❌ OpenCode hit an error", `Something went wrong: ${msg}`)
         }
 
         case "session.updated":
           if (p.info?.id) sessions.delete(p.info.id) // pick up renamed titles
+          if (p.info?.id && p.info.id === titleSession) updateTitle() // OpenCode may have reset the title
           return
       }
     },

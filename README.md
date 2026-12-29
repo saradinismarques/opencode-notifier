@@ -26,7 +26,7 @@ macOS notifications for [opencode](https://opencode.ai), with **Allow / Always a
 ## Installation
 
 ```bash
-git clone https://github.com/saradinismarques/opencode-notifier.git
+git clone https://github.com/<you>/opencode-notifier.git
 cd opencode-notifier
 
 # 1. Install the plugin (opencode loads everything in this folder automatically)
@@ -87,5 +87,3 @@ Then restart opencode.
 ## License
 
 MIT
-
-
