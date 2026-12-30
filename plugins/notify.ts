@@ -79,8 +79,10 @@ const terminalFocused = async () => {
 }
 
 // Tab title status icons. OpenCode sets the title to "OC | <session>"; we add an icon in front.
-const TITLE_ICONS = { working: "⏳", waiting: "🔔", done: "✅", error: "❌" } as const
+// Same icons as the notifications: ❓ question, 🔐 approval needed.
+const TITLE_ICONS = { working: "⏳", question: "❓", permission: "🔐", done: "✅", error: "❌" } as const
 type TitleState = keyof typeof TITLE_ICONS | "idle"
+const isWaiting = (s: TitleState) => s === "question" || s === "permission"
 
 // Writes the tab title straight to this session's terminal (OSC 0 escape sequence).
 const setTabTitle = async (title: string) => {
@@ -294,7 +296,7 @@ export const Notify: Plugin = async ({ client, directory, serverUrl }) => {
             if (!busySince.has(p.sessionID) && !(await session(p.sessionID)).child) void clearNotifications()
             markBusy(p.sessionID)
             // Don't hide a pending question/approval behind "working".
-            if (!(p.sessionID === titleSession && titleState === "waiting")) void setTitleState(p.sessionID, "working")
+            if (!(p.sessionID === titleSession && isWaiting(titleState))) void setTitleState(p.sessionID, "working")
           }
           return
 
@@ -311,7 +313,7 @@ export const Notify: Plugin = async ({ client, directory, serverUrl }) => {
         }
 
         case "question.asked": {
-          void setTitleState(p.sessionID, "waiting")
+          void setTitleState(p.sessionID, "question")
           markBusy(p.sessionID)
           neededInput.add(p.sessionID)
           const qs = p.questions ?? []
@@ -329,12 +331,12 @@ export const Notify: Plugin = async ({ client, directory, serverUrl }) => {
         case "question.rejected":
           waiting.delete(p.requestID ?? p.id)
           void clearNotifications() // you answered, so you're here
-          if (p.sessionID === titleSession && titleState === "waiting") void setTitleState(p.sessionID, "working")
+          if (p.sessionID === titleSession && isWaiting(titleState)) void setTitleState(p.sessionID, "working")
           return
 
         case "permission.asked": {
           const id: string | undefined = p.id
-          void setTitleState(p.sessionID, "waiting")
+          void setTitleState(p.sessionID, "permission")
           markBusy(p.sessionID)
           neededInput.add(p.sessionID)
           const action = PERMISSIONS[p.permission] ?? `Wants to use ${p.permission ?? "a tool"}`
@@ -361,7 +363,7 @@ export const Notify: Plugin = async ({ client, directory, serverUrl }) => {
           // Answered in the terminal (or via a button): clear the notification.
           const id = p.permissionID ?? p.requestID
           waiting.delete(id)
-          if (p.sessionID === titleSession && titleState === "waiting") void setTitleState(p.sessionID, "working")
+          if (p.sessionID === titleSession && isWaiting(titleState)) void setTitleState(p.sessionID, "working")
           pending.get(id)?.kill("SIGTERM")
           pending.delete(id)
           void clearNotifications() // you answered, so you're here
